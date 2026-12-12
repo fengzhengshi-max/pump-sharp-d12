@@ -32,32 +32,31 @@ const LAMPORTS = 1_000_000_000;
 // Tunable knobs, grouped so a tuning pass touches one place.
 const CFG = {
   // Entry filters.
-  minRealSol: 1.2, // curve must already hold this much real SOL
+  minRealSol: 8, // curve must already hold this much real SOL
   maxRealSol: 70, // near graduation the curve math changes character
-  minAgeSlots: 15, // let the launch sniper scrum settle first
-  maxAgeSlots: 9000, // stale coins rarely start a fresh leg
-  lookbackSlots: 150, // momentum measured over roughly one minute
-  minMomentum: 0.1, // +10% over the lookback ...
-  maxMomentum: 1.6, // ... but not already parabolic
-  minTradesWindow: 6, // prints inside the lookback window
-  minBuyShare: 0.58, // fraction of window volume that is buys
-  minBuyersWindow: 4, // distinct buyers inside the window
+  minAgeSlots: 100, // let the launch sniper scrum settle first
+  maxAgeSlots: 6000, // stale coins rarely start a fresh leg
+  lookbackSlots: 300, // momentum measured over roughly two minutes
+  minMomentum: 0.25, // +25% over the lookback ...
+  maxMomentum: 0.8, // ... but not already parabolic
+  minTradesWindow: 15, // prints inside the lookback window
+  minBuyShare: 0.8, // fraction of window volume that is buys
+  minBuyersWindow: 10, // distinct buyers inside the window
   // Sizing.
-  reserveSlice: 0.0085, // fraction of real reserve per buy (cap is 1%)
-  maxBuySol: 0.45,
+  reserveSlice: 0.0035, // fraction of real reserve per buy (cap is 1%)
+  maxBuySol: 0.1,
   minBuySol: 0.02, // guardrail round trip needs >= 0.01 SOL buys
-  cashSlice: 0.09, // never commit more than this share of cash at once
+  cashSlice: 0.02, // never commit more than this share of cash at once
   // Exits.
-  stopLoss: -0.16,
-  trailArm: 0.35, // trailing stop arms once up this much
-  trailGap: 0.16, // sell when price falls this far below the peak
-  hardTakeProfit: 1.8,
-  timeStopSlots: 1800, // ~12 minutes sideways is long enough
-  timeStopMinGain: 0.08,
-  cooldownSlots: 600, // do not re-enter a mint right after leaving it
+  stopLoss: -0.12,
+  trailArm: 0.2, // trailing stop arms once up this much
+  trailGap: 0.1, // sell when price falls this far below the peak
+  hardTakeProfit: 0.45,
+  timeStopSlots: 1500, // ~10 minutes sideways is long enough
+  timeStopMinGain: 0.05,
+  cooldownSlots: 3000, // do not re-enter a mint right after leaving it
   // Guardrail pacing: distinct coins that must complete a round trip.
-  targetDistinct: 26,
-  relaxAfterSlots: 20000, // start loosening if distinct count lags
+  targetDistinct: 22,
 };
 
 type Print = {
@@ -84,11 +83,16 @@ type Held = {
   cost: number; // lamports paid, as reported by the account
   entrySlot: number;
   peakPrice: number;
-  selling: boolean; // a sell order is already in flight
 };
 
 const coins = new Map<string, Coin>();
 const held = new Map<string, Held>();
+// Orders decided at a slot only fill a couple of slots later, and the
+// account in the next batch does not show them yet. Without tracking
+// what is already in flight we would re-buy the same mint every batch
+// and stack duplicate sells on top of each other.
+const pendingBuys = new Map<string, number>(); // mint -> decided slot
+const pendingSells = new Map<string, number>(); // mint -> decided slot
 const lastExitSlot = new Map<string, number>();
 const tradedMints = new Set<string>();
 
@@ -177,8 +181,8 @@ function syncAccount(account: any): void {
     if (prev) {
       prev.tokens = tokens;
       prev.cost = num(pos.cost_lamports);
-      if (tokens > 0n) prev.selling = false;
     } else if (tokens > 0n) {
+      pendingBuys.delete(pos.mint);
       const c = coins.get(pos.mint);
       held.set(pos.mint, {
         mint: pos.mint,
@@ -186,7 +190,6 @@ function syncAccount(account: any): void {
         cost: num(pos.cost_lamports),
         entrySlot: nowSlot,
         peakPrice: c ? c.price : 0,
-        selling: false,
       });
       tradedMints.add(pos.mint);
     }
@@ -194,6 +197,7 @@ function syncAccount(account: any): void {
   for (const mint of [...held.keys()]) {
     if (!seen.has(mint)) {
       held.delete(mint);
+      pendingSells.delete(mint);
       lastExitSlot.set(mint, nowSlot);
     }
   }
@@ -205,11 +209,13 @@ type WindowStats = {
   buyShare: number;
   buyers: number;
   volSol: number;
+  offPeak: number; // how far below the window's peak price we are
 };
 
 function windowStats(c: Coin): WindowStats | null {
   const from = nowSlot - CFG.lookbackSlots;
   let firstPrice = 0;
+  let peakPrice = 0;
   let trades = 0;
   let buyVol = 0;
   let sellVol = 0;
@@ -220,6 +226,7 @@ function windowStats(c: Coin): WindowStats | null {
       continue;
     }
     if (firstPrice === 0 && pr.price > 0) firstPrice = pr.price;
+    if (pr.price > peakPrice) peakPrice = pr.price;
     trades += 1;
     if (pr.buy) {
       buyVol += pr.sol;
@@ -236,23 +243,30 @@ function windowStats(c: Coin): WindowStats | null {
     buyShare: total > 0 ? buyVol / total : 0,
     buyers: buyers.size,
     volSol: total / LAMPORTS,
+    offPeak: peakPrice > 0 ? 1 - c.price / peakPrice : 0,
   };
 }
 
 // How far to relax the entry bar so the distinct-coin guardrail is met
-// even in a quiet window: 0 = strict, grows as time passes with too few
-// coins traded. The final window is six hours (~54k slots); the dev
-// window is longer, so pacing keys off elapsed slots, not a deadline.
+// even in a quiet window: 0 = strict, grows when the distinct count
+// falls behind the pace a six-hour final window (~54k slots) demands.
+// The dev window runs longer, so on dev data this only loosens the bar
+// early on if almost nothing has traded; once the target is reached it
+// stays strict for the rest of the window.
 function relaxLevel(): number {
   const elapsed = firstSlot < 0 ? 0 : nowSlot - firstSlot;
   if (tradedMints.size >= CFG.targetDistinct) return 0;
-  if (elapsed < CFG.relaxAfterSlots) return 0;
-  const steps = Math.floor((elapsed - CFG.relaxAfterSlots) / 12000);
-  return Math.min(3, 1 + steps);
+  if (elapsed < 6000) return 0;
+  const expected = (CFG.targetDistinct * elapsed) / 54000;
+  const deficit = expected - tradedMints.size;
+  if (deficit < 2) return 0;
+  if (deficit < 5) return 1;
+  if (deficit < 9) return 2;
+  return 3;
 }
 
 function entryScore(c: Coin, relax: number): number | null {
-  if (c.completed || held.has(c.mint)) return null;
+  if (c.completed || held.has(c.mint) || pendingBuys.has(c.mint)) return null;
   const age = nowSlot - c.bornSlot;
   if (age < CFG.minAgeSlots || age > CFG.maxAgeSlots) return null;
   const realSol = c.realQuote / LAMPORTS;
@@ -290,7 +304,9 @@ function decideOrders(): any[] {
   // Exits first: freeing a slot matters more than opening a new one.
   for (const h of held.values()) {
     if (orders.length >= maxOrders) break;
-    if (h.selling || h.tokens <= 0n) continue;
+    if (h.tokens <= 0n) continue;
+    const sellSent = pendingSells.get(h.mint);
+    if (sellSent !== undefined && nowSlot - sellSent < 60) continue;
     const c = coins.get(h.mint);
     if (!c || c.price <= 0) continue;
     if (c.price > h.peakPrice) h.peakPrice = c.price;
@@ -306,7 +322,7 @@ function decideOrders(): any[] {
     else if (peakGain >= CFG.trailArm && c.price <= h.peakPrice * (1 - CFG.trailGap)) sell = true;
     else if (heldSlots >= CFG.timeStopSlots && gain < CFG.timeStopMinGain) sell = true;
     if (sell) {
-      h.selling = true;
+      pendingSells.set(h.mint, nowSlot);
       orders.push({
         side: "sell",
         client_id: `s${++orderSeq}`,
@@ -318,7 +334,12 @@ function decideOrders(): any[] {
   }
 
   // Entries: fill free position slots with the best-scoring candidates.
-  const freeSlots = maxOpen - held.size;
+  // Buys already in flight occupy a slot too; stale ones (rejected or
+  // failed, so no position ever appeared) expire and free theirs.
+  for (const [mint, sent] of pendingBuys) {
+    if (nowSlot - sent > 120) pendingBuys.delete(mint);
+  }
+  const freeSlots = maxOpen - held.size - pendingBuys.size;
   if (freeSlots > 0 && orders.length < maxOrders) {
     const relax = relaxLevel();
     const candidates: { coin: Coin; score: number }[] = [];
@@ -337,6 +358,7 @@ function decideOrders(): any[] {
       if (size < CFG.minBuySol * LAMPORTS) continue;
       if (size > cash * 0.5) continue;
       cash -= size; // reserve locally so later picks this batch stay honest
+      pendingBuys.set(coin.mint, nowSlot);
       opened += 1;
       orders.push({
         side: "buy",
